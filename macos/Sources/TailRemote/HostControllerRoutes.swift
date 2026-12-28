@@ -219,10 +219,22 @@ extension HostController {
             let hostIPs: [String]
             let viewer: TSAccess.Node?
             if req.direct {
-                guard let hostIP = DirectNetwork.resolveHostIP(hostHeader: req.hostHeader, clientIP: req.clientIP) else {
+                var directIPs: [String] = []
+                if let hostIP = DirectNetwork.resolveHostIP(hostHeader: req.hostHeader, clientIP: req.clientIP) {
+                    directIPs.append(hostIP)
+                }
+                if let rawPublic = ProcessInfo.processInfo.environment["TAILREMOTE_PUBLIC_IP"] {
+                    for part in rawPublic.split(separator: ",") {
+                        let ip = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !ip.isEmpty && !directIPs.contains(ip) {
+                            directIPs.append(ip)
+                        }
+                    }
+                }
+                guard !directIPs.isEmpty else {
                     throw PlatformError("No active IPv4 interface available for Direct Network.", status: 500)
                 }
-                hostIPs = [hostIP]
+                hostIPs = directIPs
                 viewer = nil
             } else {
                 let link: TSAccess.Link

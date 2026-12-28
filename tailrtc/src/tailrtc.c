@@ -183,6 +183,106 @@ void tailrtc_free_resources(tailrtc_t *rtc)
     free(rtc);
 }
 
+static int parse_udp_port_range(uint16_t *start_out, uint16_t *end_out)
+{
+    const char *env = getenv("TAILREMOTE_UDP_PORT");
+    if (!env || !*env) {
+        return 0;
+    }
+    char *endp = NULL;
+    long start = strtol(env, &endp, 10);
+    if (endp == env || start < 1 || start > 65535) {
+        return 0;
+    }
+    long end = start;
+    if (*endp == '-') {
+        char *endp2 = NULL;
+        end = strtol(endp + 1, &endp2, 10);
+        if (endp2 == endp + 1 || *endp2 != 0 || end < start || end > 65535) {
+            return 0;
+        }
+    } else if (*endp != 0) {
+        return 0;
+    }
+    *start_out = (uint16_t)start;
+    *end_out = (uint16_t)end;
+    return 1;
+}
+
+static int bind_udp6_configured(tailrtc_sock_t sock, uint16_t *port_out)
+{
+    uint16_t start_port = 0, end_port = 0;
+    int has_range = parse_udp_port_range(&start_port, &end_port);
+    if (has_range) {
+        int reuse = 1;
+        (void)tailrtc_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        for (uint32_t p = start_port; p <= end_port; p++) {
+            struct sockaddr_in6 bind6;
+            memset(&bind6, 0, sizeof(bind6));
+            bind6.sin6_family = AF_INET6;
+            bind6.sin6_addr = in6addr_any;
+            bind6.sin6_port = htons((uint16_t)p);
+            if (bind(sock, (struct sockaddr *)&bind6, sizeof(bind6)) == 0) {
+                socklen_t alen6 = sizeof(bind6);
+                if (getsockname(sock, (struct sockaddr *)&bind6, &alen6) == 0) {
+                    *port_out = ntohs(bind6.sin6_port);
+                    return 0;
+                }
+            }
+        }
+    }
+    struct sockaddr_in6 bind6;
+    memset(&bind6, 0, sizeof(bind6));
+    bind6.sin6_family = AF_INET6;
+    bind6.sin6_addr = in6addr_any;
+    bind6.sin6_port = 0;
+    if (bind(sock, (struct sockaddr *)&bind6, sizeof(bind6)) == 0) {
+        socklen_t alen6 = sizeof(bind6);
+        if (getsockname(sock, (struct sockaddr *)&bind6, &alen6) == 0) {
+            *port_out = ntohs(bind6.sin6_port);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int bind_udp4_configured(tailrtc_sock_t sock, uint16_t *port_out)
+{
+    uint16_t start_port = 0, end_port = 0;
+    int has_range = parse_udp_port_range(&start_port, &end_port);
+    if (has_range) {
+        int reuse = 1;
+        (void)tailrtc_setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        for (uint32_t p = start_port; p <= end_port; p++) {
+            struct sockaddr_in bind4;
+            memset(&bind4, 0, sizeof(bind4));
+            bind4.sin_family = AF_INET;
+            bind4.sin_addr.s_addr = htonl(INADDR_ANY);
+            bind4.sin_port = htons((uint16_t)p);
+            if (bind(sock, (struct sockaddr *)&bind4, sizeof(bind4)) == 0) {
+                socklen_t alen4 = sizeof(bind4);
+                if (getsockname(sock, (struct sockaddr *)&bind4, &alen4) == 0) {
+                    *port_out = ntohs(bind4.sin_port);
+                    return 0;
+                }
+            }
+        }
+    }
+    struct sockaddr_in bind4;
+    memset(&bind4, 0, sizeof(bind4));
+    bind4.sin_family = AF_INET;
+    bind4.sin_addr.s_addr = htonl(INADDR_ANY);
+    bind4.sin_port = 0;
+    if (bind(sock, (struct sockaddr *)&bind4, sizeof(bind4)) == 0) {
+        socklen_t alen4 = sizeof(bind4);
+        if (getsockname(sock, (struct sockaddr *)&bind4, &alen4) == 0) {
+            *port_out = ntohs(bind4.sin_port);
+            return 0;
+        }
+    }
+    return -1;
+}
+
 tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
 {
 #if defined(_WIN32)
@@ -252,17 +352,8 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
     if (tailrtc_sock_is_valid(rtc->sock)) {
         int v6only = 0;
         if (tailrtc_setsockopt(rtc->sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only)) == 0) {
-            struct sockaddr_in6 bind6;
-            memset(&bind6, 0, sizeof(bind6));
-            bind6.sin6_family = AF_INET6;
-            bind6.sin6_addr = in6addr_any;
-            bind6.sin6_port = 0;
-            if (bind(rtc->sock, (struct sockaddr *)&bind6, sizeof(bind6)) == 0) {
-                socklen_t alen6 = sizeof(bind6);
-                if (getsockname(rtc->sock, (struct sockaddr *)&bind6, &alen6) == 0) {
-                    rtc->local_port = ntohs(bind6.sin6_port);
-                    dual_stack = 1;
-                }
+            if (bind_udp6_configured(rtc->sock, &rtc->local_port) == 0) {
+                dual_stack = 1;
             }
         }
         if (!dual_stack) {
@@ -276,21 +367,10 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
             tailrtc_destroy(rtc);
             return NULL;
         }
-        struct sockaddr_in bind4;
-        memset(&bind4, 0, sizeof(bind4));
-        bind4.sin_family = AF_INET;
-        bind4.sin_addr.s_addr = htonl(INADDR_ANY);
-        bind4.sin_port = 0;
-        if (bind(rtc->sock, (struct sockaddr *)&bind4, sizeof(bind4)) != 0) {
+        if (bind_udp4_configured(rtc->sock, &rtc->local_port) != 0) {
             tailrtc_destroy(rtc);
             return NULL;
         }
-        socklen_t alen4 = sizeof(bind4);
-        if (getsockname(rtc->sock, (struct sockaddr *)&bind4, &alen4) != 0) {
-            tailrtc_destroy(rtc);
-            return NULL;
-        }
-        rtc->local_port = ntohs(bind4.sin_port);
     }
     rtc->is_dual_stack = dual_stack;
     set_nonblocking(rtc->sock);
